@@ -1,0 +1,3 @@
+requests==2.34.2   # crawlers only
+tiktoken==0.14.0   # optional: token count in main.py
+pyspark==4.3.0   # Spark scripts only (also needs Java 17+)

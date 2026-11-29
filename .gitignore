@@ -1,0 +1,7 @@
+__pycache__/
+.venv/
+docs/
+logs/
+*.zip
+data/*
+!data/sample_records.jsonl

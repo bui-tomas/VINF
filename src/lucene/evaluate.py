@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""
+Evaluation: precision / recall of our own tf-idf index, the Lucene index and the search form of the
+crawled domain (mathgenealogy.org), on the same information needs.
+
+    python3 src/lucene/evaluate.py [--refresh]      (run in the Lucene Docker image, see README)
+
+Relevance is decided by a rule on the raw records (data/mgp_records.jsonl), which does not depend on
+any analyzer or index. P@10 = relevant among the first 10 returned results / 10 (or fewer if fewer were returned);
+precision = relevant among all returned results / all returned; recall = relevant results
+among all returned / all relevant records. The domain search form is queried over the network (once;
+answers are cached in data/lucene/domain_cache.json, a 2 s pause between requests) and returns
+unranked, alphabetically sorted results, so for it P@10 is the first 10 rows of that list.
+"""
+
+import argparse
+import html as htmllib
+import json
+import os
+import re
+import sys
+import time
+import urllib.parse
+import urllib.request
+
+import lucene
+from java.nio.file import Paths
+from org.apache.lucene.index import DirectoryReader
+from org.apache.lucene.search import IndexSearcher
+from org.apache.lucene.search.similarities import BM25Similarity
+from org.apache.lucene.store import FSDirectory
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
+sys.path.insert(0, os.path.join(ROOT, "src"))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from indexer.indexer import Indexer
+from search_lucene import build_query, search
+
+CACHE = os.path.join(ROOT, "data", "lucene", "domain_cache.json")
+ROW = re.compile(r'<a href="id\.php\?id=(\d+)">([^<]*)</a></td>\s*<td>([^<]*)</td>\s*<td>([^<]*)</td>')
+
+
+def words(text):
+    return set(re.findall(r"[a-z]+", (text or "").lower()))
+
+
+# (information need, relevance rule on a record, own query, Lucene query, Lucene year range, MGP form fields)
+QUERIES = [
+    ("person David Hilbert",
+     lambda r: {"david", "hilbert"} <= words(r["name"]),
+     "name:david name:hilbert", "name:david AND name:hilbert", None,
+     {"given_name": "david", "family_name": "hilbert"}),
+    ("everybody called Anderson",
+     lambda r: "anderson" in words(r["name"]),
+     "name:anderson", "name:anderson", None,
+     {"family_name": "anderson"}),
+    ("PhDs from Princeton University",
+     lambda r: "princeton university" in (r.get("university") or "").lower(),
+     "princeton university", 'university:"princeton university"', None,
+     {"school": "Princeton University"}),
+    ("theses about group theory",
+     lambda r: "group theory" in (r.get("thesis_title") or "").lower(),
+     "group theory", 'thesis_title:"group theory"', None,
+     {"thesis": "group theory"}),
+    ("topology theses in 2012",
+     lambda r: "topology" in words(r.get("thesis_title")) and r.get("year") == 2012,
+     None, "thesis_title:topology", (2012, 2012),
+     {"thesis": "topology", "year": "2012"}),
+    ("Hilbert, typed Hilbart",
+     lambda r: "hilbert" in words(r["name"]),
+     "hilbart", "name:hilbart~", None,
+     {"family_name": "hilbart"}),
+]
+
+
+def load_relevant():
+    rules = [q[1] for q in QUERIES]
+    relevant = [set() for _ in QUERIES]
+    with open(os.path.join(ROOT, "data", "mgp_records.jsonl"), encoding="utf-8") as f:
+        for line in f:
+            record = json.loads(line)
+            for i, rule in enumerate(rules):
+                if rule(record):
+                    relevant[i].add(record["id"])
+    return relevant
+
+
+def domain_search(fields, cache, refresh):
+    key = json.dumps(fields, sort_keys=True)
+    if key in cache and not refresh:
+        return cache[key]
+    form = {"chrono": "0", "given_name": "", "other_names": "", "family_name": "", "school": "",
+            "year": "", "thesis": "", "country": "", "msc": "", "submit": "Search"}
+    form.update(fields)
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor())
+    request = urllib.request.Request("https://www.mathgenealogy.org/query-prep.php",
+                                     urllib.parse.urlencode(form).encode(),
+                                     {"User-Agent": "Mozilla/5.0 (student IR project)"})
+    html = opener.open(request, timeout=60).read().decode("utf-8", "replace")
+    rows = [[int(i), htmllib.unescape(n).strip(), htmllib.unescape(s).strip(), y.strip()] for i, n, s, y in ROW.findall(html)]
+    time.sleep(2)  # be polite to the server
+    cache[key] = rows
+    return rows
+
+
+def precision_recall(ids, relevant):
+    top = ids[:10]
+    p10 = sum(1 for i in top if i in relevant) / len(top) if top else 0.0
+    hits = len(set(ids) & relevant)
+    precision = hits / len(ids) if ids else 0.0
+    return p10, precision, (hits / len(relevant) if relevant else float("nan"))
+
+
+def main():
+    parser = argparse.ArgumentParser(description="precision / recall of the three systems")
+    parser.add_argument("--refresh", action="store_true", help="query the domain search again")
+    args = parser.parse_args()
+
+    relevant = load_relevant()
+    old = Indexer.load(os.path.join(ROOT, "data", "lucene", "old_index.pkl"))
+    lucene.initVM(vmargs=["-Djava.awt.headless=true"])
+    searcher = IndexSearcher(DirectoryReader.open(FSDirectory.open(Paths.get(os.path.join(ROOT, "data", "lucene", "index")))))
+    searcher.setSimilarity(BM25Similarity())
+    cache = json.load(open(CACHE)) if os.path.exists(CACHE) else {}
+
+    print(f"{'information need':<32}{'system':<10}{'returned':>9}{'P@10':>7}{'prec.':>7}{'recall':>8}   first results")
+    sums = {}
+    for (need, _, own_q, lucene_q, year, form), rel in zip(QUERIES, relevant):
+        results = {}
+        if own_q:
+            ids = [d for d, _ in old.search(own_q, idf="smooth", top=10**9, mode="and")]
+            results["own"] = (ids, [old.label(d) for d in ids[:3]])
+        total, hits = search(searcher, build_query(lucene_q, year), 10)
+        all_hits = search(searcher, build_query(lucene_q, year), max(total, 1))[1]
+        results["Lucene"] = ([int(h[1]) for h in all_hits], [f"{h[2]} ({h[3]})" for h in hits[:3]])
+        rows = domain_search(form, cache, args.refresh)
+        results["domain"] = ([r[0] for r in rows], [f"{r[1]} ({r[2]})" for r in rows[:3]])
+        print(f"{need} [{len(rel)} relevant records]")
+        for system in ("own", "Lucene", "domain"):
+            if system not in results:
+                print(f"{'':<32}{system:<10}{'n/a (no range / field query)':>24}")
+                continue
+            ids, shown = results[system]
+            p10, prec, recall = precision_recall(ids, rel)
+            sums.setdefault(system, []).append((p10, prec, recall))
+            print(f"{'':<32}{system:<10}{len(ids):>9}{p10:>7.2f}{prec:>7.2f}{recall:>8.2f}   {'; '.join(shown)}")
+    json.dump(cache, open(CACHE, "w"), ensure_ascii=False)
+    print("\nmean over the queries each system could answer")
+    for system, values in sums.items():
+        print(f"  {system:<8} P@10 {sum(v[0] for v in values) / len(values):.2f}   precision {sum(v[1] for v in values) / len(values):.2f}   recall {sum(v[2] for v in values) / len(values):.2f}   ({len(values)} queries)")
+
+
+if __name__ == "__main__":
+    main()
