@@ -50,7 +50,7 @@ QUERIES = [
      lambda r: {"david", "hilbert"} <= words(r["name"]),
      "name:david name:hilbert", "name:david AND name:hilbert", None,
      {"given_name": "david", "family_name": "hilbert"}),
-    ("everybody called Anderson",
+    ("Anderson anywhere in the name",
      lambda r: "anderson" in words(r["name"]),
      "name:anderson", "name:anderson", None,
      {"family_name": "anderson"}),
@@ -59,7 +59,7 @@ QUERIES = [
      "princeton university", 'university:"princeton university"', None,
      {"school": "Princeton University"}),
     ("theses about group theory",
-     lambda r: "group theory" in (r.get("thesis_title") or "").lower(),
+     lambda r: re.search(r"\bgroup theory\b", (r.get("thesis_title") or "").lower()) is not None,
      "group theory", 'thesis_title:"group theory"', None,
      {"thesis": "group theory"}),
     ("topology theses in 2012",
@@ -101,6 +101,95 @@ def domain_search(fields, cache, refresh):
     time.sleep(2)  # be polite to the server
     cache[key] = rows
     return rows
+
+
+# Ranking quality. Graded relevance (3 best .. 0) decided by a rule on the record's fields, for the SAME plain
+# query typed into both systems. 1 = every query word occurs somewhere in the record's text fields.
+def _text(r):
+    advisors = " ".join(a["name"] for a in r.get("advisors") or [])
+    return words(" ".join(filter(None, [r.get("name"), r.get("thesis_title"), r.get("university"), r.get("msc_name"), advisors])))
+
+
+def _phrase(text, phrase):
+    return re.search(r"\b" + phrase + r"\b", (text or "").lower()) is not None
+
+
+def _surname(r):
+    parts = [w for w in re.findall(r"[a-z]+", (r.get("name") or "").lower()) if w not in ("jr", "sr", "ii", "iii")]
+    return parts[-1] if parts else ""
+
+
+def _g(r, query_words, top, mid):
+    if not query_words <= _text(r):
+        return 0
+    return 3 if top(r) else 2 if mid(r) else 1
+
+
+RANK_QUERIES = [
+    ("hilbert", lambda r: _g(r, {"hilbert"}, lambda r: "hilbert" in words(r["name"]),
+                             lambda r: any("hilbert" in words(a["name"]) for a in r.get("advisors") or []))),
+    ("david hilbert", lambda r: _g(r, {"david", "hilbert"}, lambda r: {"david", "hilbert"} <= words(r["name"]),
+                                   lambda r: "hilbert" in words(r["name"]) or any(
+                                       {"david", "hilbert"} <= words(a["name"]) for a in r.get("advisors") or []))),
+    ("anderson", lambda r: _g(r, {"anderson"}, lambda r: _surname(r) == "anderson",
+                              lambda r: "anderson" in words(r["name"]))),
+    ("princeton university", lambda r: _g(r, {"princeton", "university"},
+                                          lambda r: (r.get("university") or "").lower() == "princeton university",
+                                          lambda r: "princeton" in words(r.get("university")))),
+    ("group theory", lambda r: _g(r, {"group", "theory"}, lambda r: _phrase(r.get("thesis_title"), "group theory"),
+                                  lambda r: {"group", "theory"} <= words(r.get("thesis_title")))),
+    ("topology", lambda r: _g(r, {"topology"}, lambda r: "topology" in words(r.get("thesis_title")),
+                              lambda r: "topology" in words(r.get("msc_name")))),
+    ("equations of state", lambda r: _g(r, {"equations", "state"},
+                                        lambda r: _phrase(r.get("thesis_title"), "equations of state"),
+                                        lambda r: {"equations", "state"} <= words(r.get("thesis_title")))),
+]
+
+
+def ndcg_mrr(grades, grade_counts):
+    """NDCG@10 (gain 2^g - 1) and reciprocal rank of the first grade-3 result."""
+    import math
+    dcg = sum((2 ** g - 1) / math.log2(i + 2) for i, g in enumerate(grades[:10]))
+    ideal, i = 0.0, 0
+    for g in (3, 2, 1):
+        for _ in range(min(grade_counts[g], 10 - i)):
+            ideal += (2 ** g - 1) / math.log2(i + 2)
+            i += 1
+    reciprocal = next((1 / (k + 1) for k, g in enumerate(grades) if g == 3), 0.0)
+    return (dcg / ideal if ideal else float("nan")), reciprocal
+
+
+def ranking_evaluation(old, searcher):
+    tops = []
+    for text, _ in RANK_QUERIES:
+        own = [d for d, _ in old.search(text, idf="smooth", top=10, mode="and")]
+        luc = [int(h[1]) for h in search(searcher, build_query(text), 10)[1]]
+        tops.append({"own": own, "Lucene": luc})
+    wanted = {d for t in tops for ids in t.values() for d in ids}
+    counts = [{1: 0, 2: 0, 3: 0} for _ in RANK_QUERIES]
+    grades = [{} for _ in RANK_QUERIES]
+    with open(os.path.join(ROOT, "data", "mgp_records.jsonl"), encoding="utf-8") as f:
+        for line in f:
+            r = json.loads(line)
+            for i, (_, grader) in enumerate(RANK_QUERIES):
+                g = grader(r)
+                if g:
+                    counts[i][g] += 1
+                if r["id"] in wanted:
+                    grades[i][r["id"]] = g
+    print("\nRanking quality: graded relevance (3 = name/title match, 2 = weaker field, 1 = words elsewhere, 0 = wrong), same plain query in both systems")
+    print(f"{'query':<24}{'graded docs 3/2/1':>20}   {'NDCG@10 own':>12}{'NDCG@10 Lucene':>16}{'MRR own':>10}{'MRR Lucene':>12}")
+    totals = {"own": [], "Lucene": []}
+    for i, (text, _) in enumerate(RANK_QUERIES):
+        row = {}
+        for system in ("own", "Lucene"):
+            row[system] = ndcg_mrr([grades[i].get(d, 0) for d in tops[i][system]], counts[i])
+            totals[system].append(row[system])
+        c = counts[i]
+        print(f"{text:<24}{c[3]:>8}/{c[2]}/{c[1]:<7}   {row['own'][0]:>12.2f}{row['Lucene'][0]:>16.2f}{row['own'][1]:>10.2f}{row['Lucene'][1]:>12.2f}")
+    for system in totals:
+        n = len(totals[system])
+        print(f"  mean {system:<7} NDCG@10 {sum(v[0] for v in totals[system]) / n:.2f}   MRR {sum(v[1] for v in totals[system]) / n:.2f}")
 
 
 def precision_recall(ids, relevant):
@@ -145,6 +234,7 @@ def main():
             sums.setdefault(system, []).append((p10, prec, recall))
             print(f"{'':<32}{system:<10}{len(ids):>9}{p10:>7.2f}{prec:>7.2f}{recall:>8.2f}   {'; '.join(shown)}")
     json.dump(cache, open(CACHE, "w"), ensure_ascii=False)
+    ranking_evaluation(old, searcher)
     print("\nmean over the queries each system could answer")
     for system, values in sums.items():
         print(f"  {system:<8} P@10 {sum(v[0] for v in values) / len(values):.2f}   precision {sum(v[1] for v in values) / len(values):.2f}   recall {sum(v[2] for v in values) / len(values):.2f}   ({len(values)} queries)")
