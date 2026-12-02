@@ -51,8 +51,6 @@ python3 src/spark/wiki_join.py --dump data/wiki_en/enwiki-latest-pages-articles-
 
 `wiki_join.py` reads the Wikipedia dump in parallel, keeps scientists with a birth year, extracts name, years, categories and infobox fields with regexes, and joins them to the MGP records on first + last name (compatible middle initials, degree year 20-50 years after birth). The statistics are printed and the results are written as parquet to `--out`. Without `--dump` it uses the small Simple English dump in `data/wiki_simple/`; `--mgp` accepts the JSONL file or the directory written by `mgp_extract.py`.
 
-The dumps come from https://dumps.wikimedia.org/ (`enwiki-latest-pages-articles-multistream.xml.bz2`, 27 GB; `simplewiki-...`, 0.4 GB). `mgp_records.jsonl` is rewritten by `run_extractor.py`, so do not run it just to see its options.
-
 ## Lucene (consultation 4)
 
 PyLucene runs in a Docker image (`docker pull coady/pylucene`), the project folder is mounted as `/work`:
@@ -71,3 +69,57 @@ python3 src/main.py --index data/lucene/old_index.pkl      # our own index, need
 $L src/lucene/compare_indexes.py                           # own index vs Lucene on 6 queries
 $L src/lucene/evaluate.py                                 # precision / recall: own index vs Lucene vs the mathgenealogy.org search form
 ```
+
+## Quick start (from the ZIP or a clone)
+
+Everything is run from the project root.
+
+**1. Own index (pure Python, builds itself on first use):**
+
+```
+python3 src/main.py                                    # build the index (about 45 s) and save data/index.pkl
+python3 src/main.py --search "princeton university"    # search it (builds the index first if it is missing)
+python3 src/main.py --search "name:hilbert name:david" # name field only
+python3 src/main.py --search "equations of state" --idf penalized --top 5   # idf method: classic, smooth, penalized
+python3 src/main.py --compare                          # compare the 3 idf methods on 3 queries
+```
+
+It reads `data/mgp_records.jsonl`; if that file is missing it uses `data/sample_records.jsonl` (5 000 records).
+
+**2. Lucene index (needs Docker; it is NOT built automatically):**
+
+```
+docker pull coady/pylucene
+L="docker run --rm -v $PWD:/work -w /work coady/pylucene python"
+$L src/lucene/index_lucene.py                          # build data/lucene/index (about 1 min, 35 MiB)
+$L src/lucene/search_lucene.py "david hilbert" --top 5
+```
+
+`index_lucene.py` needs two input files, and stops with `FileNotFoundError` if either is missing:
+
+| File | Where it comes from |
+|---|---|
+| `data/mgp_records.jsonl` | the 342 008 records: in `vinf-odovzdanie2-with-data.zip`, or from the crawler and `src/extractor/run_extractor.py` |
+| `data/lucene/wiki_join.jsonl` | the Wikipedia fields: in the same ZIP, or from `python3 src/spark/export_join.py` (needs the Spark join output) |
+
+The finished index (`data/lucene/index`) is already inside `vinf-odovzdanie2-with-data.zip`, so there it can be searched without building anything. The small ZIP and a plain GitHub clone only contain the 5 000-record sample, so they cannot build the full Lucene index.
+
+**3. Comparison and evaluation (after steps 1 and 2):**
+
+```
+python3 src/main.py --index data/lucene/old_index.pkl   # save our own index where the comparison expects it (needed once, about 45 s)
+$L src/lucene/compare_indexes.py                        # own index vs Lucene, side by side
+$L src/lucene/evaluate.py                               # precision, recall, NDCG, MRR and the live mathgenealogy.org search form
+```
+
+**4. Tests:**
+
+```
+python3 -m unittest discover -s src/extractor/tests -v
+```
+
+## What is in the ZIPs
+
+- `vinf-odovzdanie2.zip` (0.6 MB): code, README, `requirements.txt` and the 5 000-record sample.
+- `vinf-odovzdanie2-with-data.zip` (61 MB): the same plus `data/mgp_records.jsonl`, `data/lucene/wiki_join.jsonl`, the finished `data/lucene/index`, `data/mgp_stats.json` and the saved evaluation output.
+- Not included (too large): the crawled HTML pages (4.1 GB), the Wikipedia dump (26 GB), the Spark output and `data/index.pkl`. They are recreated by the crawler, the Spark scripts and `python3 src/main.py`.

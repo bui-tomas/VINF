@@ -3,5 +3,6 @@ __pycache__/
 docs/
 logs/
 *.zip
+!vinf-odovzdanie2-with-data.zip
 data/*
 !data/sample_records.jsonl
