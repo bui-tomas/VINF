@@ -74,6 +74,8 @@ $L src/lucene/evaluate.py                                 # precision / recall: 
 
 Everything is run from the project root.
 
+**Starting from a GitHub clone:** the clone only has the code and a 5 000-record sample. To get the full data and the finished Lucene index, unzip `vinf-odovzdanie2-with-data.zip` in an empty folder (`unzip vinf-odovzdanie2-with-data.zip -d full`, or `python3 -m zipfile -e vinf-odovzdanie2-with-data.zip full`) and work from `full/vinf/`. That folder has the code, `data/mgp_records.jsonl`, `data/lucene/wiki_join.jsonl` and `data/lucene/index`.
+
 **1. Own index (pure Python, builds itself on first use):**
 
 ```
